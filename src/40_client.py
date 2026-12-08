@@ -316,7 +316,7 @@ def explain_net_error(e):
     if any(x in low for x in ('unsafe_legacy_renegotiation', 'handshake_failure', 'unsupported_protocol',
                               'dh_key_too_small', 'wrong_version_number', 'no protocols available',
                               'sslv3_alert', 'tlsv1_alert')):
-        return ('TLS 연결에 실패했습니다. http 주소인데 https로 보냈는지(요청 노드의 "주소 앞부분") 먼저 확인하세요. '
+        return ('TLS 연결에 실패했습니다. http 서버인데 https로 보냈는지(요청 노드의 "기본 URL") 먼저 확인하세요. '
                 '오래된 서버라면 프로젝트 탭 아래 "HTTP 설정"에서 "구형 TLS 서버 허용"을 켜세요(예전 규칙은 http.tls_legacy를 true로). (%s)' % s)
     if 'getaddrinfo' in low or 'name or service not known' in low or '11001' in low:
         return '호스트 이름을 찾지 못했습니다. 주소(요청의 Host·주소 앞부분)를 확인하세요. (%s)' % s

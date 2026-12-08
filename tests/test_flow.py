@@ -622,6 +622,17 @@ def start_fault_server(box):
                 nxt = 'c%d' % (k + 10) if k + 10 < len(ids) else ''
                 return self.send(200, json.dumps({'items': [{'id': i, 'subject': 'm%d' % i} for i in ids[k:k + 10]],
                                                   'paging': {'next': nxt}}))
+            if u.path == '/file':
+                # 첨부 파일처럼: 한글 이름(filename*), 글자가 아닌 내용
+                i = int(q.get('id', '0'))
+                body = b'%PDF-1.4\n\x00\x01\x02 file ' + str(i).encode('ascii')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Disposition', "attachment; filename*=UTF-8''%s" % urllib.parse.quote('보고서_%d.pdf' % i))
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if u.path == '/dl':
                 i = int(q.get('id', '0'))
                 if cfg.get('down'):
@@ -1850,6 +1861,11 @@ def test_feat5(tmp):
     check('참조 안의 짝 맞는 {}(정규식 반복 횟수)·JSON 본문 속 참조', got == ['n1:body|re:(' + bs + 'd{4})', 'n2:x', 'n3:z'], got)
     check('참조 바꾸기는 예전 꼴 그대로(앞뒤 공백 무시)', R.sub(lambda m: '<%s>' % m.group(1), 'a{{ n1:x }}b{{n2:y}}c') == 'a<n1:x>b<n2:y>c')
     check('맨 끝 }} 앞의 역슬래시는 글자로', [m.group(1) for m in R.finditer('{{n1:x|replace:/:' + bs + '}}')] == ['n1:x|replace:/:' + bs])
+    H = lambda hs: [tuple(x.split(': ', 1)) for x in hs]
+    gs = [ev.guess_scheme(h, H(hs)) for h, hs in [('m.x', []), ('m.x:80', []), ('m.x', ['Referer: http://m.x/mail/list']),
+          ('m.x', ['Origin: https://m.x']), ('m.x', ['Referer: http://other.y/']), ('m.x:8443', [])]]
+    check('Burp 원문의 http/https 짐작: 포트 80·같은 호스트 Referer가 http면 http, 그 밖엔 https',
+          gs == ['https', 'http', 'http', 'https', 'https', 'https'], gs)
     now = datetime.datetime(2026, 12, 8, 9, 5, 7)
     dv = [ev.date_value(x, now) for x in ('date', 'date-7d', 'date:%Y%m%d', 'date+1w:%Y.%m.%d', 'date-3h:%H:%M', 'n1:date', 'dated')]
     check('날짜 식: 기본·빼기·형식·주·시간, 날짜 식이 아니면 None',
@@ -1926,6 +1942,80 @@ def test_feat5(tmp):
         httpd.server_close()
 
 
+def test_pick(tmp):
+    print('--- 행 골라 테스트·응답 종류(파일/본문)·저장 노드의 내보낼 폴더')
+    body_of = lambda ct, data, hs=(): ev.body_kind(type('R', (), {'body': data, 'ctype': ct, 'headers': list(hs)})())
+    kinds = [body_of('application/json', b'{"a":1}'), body_of('text/html', b'<html><body>x'), body_of('text/plain', b'hello'),
+             body_of('message/rfc822', b'From: a@b.example\r\nSubject: s\r\nDate: Mon, 1 Dec 2026 09:00:00 +0900\r\n\r\nx'),
+             body_of('application/pdf', b'%PDF-1.4'), body_of('text/plain', b'abc', [('Content-Disposition', 'attachment; filename="a.txt"')]),
+             body_of('', b'MZ\x00\x00'), body_of('', b'[1,2]')]
+    check('응답 종류: json·html·text·eml·file(형식)·file(첨부 헤더)·file(이진)·json(형식 없음)',
+          kinds == ['json', 'html', 'text', 'eml', 'file', 'file', 'file', 'json'], kinds)
+    box = FaultBox()
+    httpd = start_fault_server(box)
+    base = 'http://127.0.0.1:%d' % httpd.server_address[1]
+    host = base.split('//', 1)[1]
+    sc = Screen(os.path.join(tmp, 'pick'))
+    try:
+        f = fault_flow(sc, base, '행 고르기')
+        t = sc.call('/api/flow/test', {'flow': f, 'upto': 'n4', 'pick': {'node': 'n2', 'index': 3}})
+        n4 = t['samples'].get('n4') or {}
+        check('고른 행(4번째, id 4)으로 다운로드 요청', not t.get('error') and '4' in (n4.get('used') or {}).values()
+              and 'id=4' in (n4.get('url') or ''), (t.get('error'), n4.get('used'), n4.get('url')))
+        check('항목 추출 결과에 고른 행 번호', t['samples']['n2'].get('picked') == 3, t['samples']['n2'].get('picked'))
+        check('다운로드 응답 종류는 메일 원문', n4.get('body') == 'eml', n4.get('body'))
+        check('다른 행은 다음 노드로 안 보냄(다운로드 1번)', sum(1 for p in box.hits if p.startswith('/dl')) == 1,
+              [p for p in box.hits if p.startswith('/dl')])
+        t = sc.call('/api/flow/test', {'flow': f, 'upto': 'n4'})
+        check('행을 고르지 않으면 첫 행(picked 0)', t['samples']['n2'].get('picked') == 0
+              and 'id=1' in (t['samples']['n4'].get('url') or ''), (t['samples']['n2'].get('picked'), t['samples']['n4'].get('url')))
+        t = sc.call('/api/flow/test', {'flow': f, 'upto': 'n4', 'pick': {'node': 'n2', 'index': 10}})
+        check('없는 행이면 알림', '11번째 행이 없습니다' in (t.get('error') or ''), t.get('error'))
+
+        # 파일 응답: 종류·이름·내려받기, 저장 노드의 내보낼 폴더
+        g = sc.call('/api/flow/new', {'name': '파일 받기'})['flow']
+        g['http'] = {'delay': 0, 'retries': 0}
+        L = 'GET /list?folder=INBOX&page=1 HTTP/1.1\r\nHost: %s\r\nCookie: SID=abc\r\n\r\n' % host
+        D = 'GET /file?id=5 HTTP/1.1\r\nHost: %s\r\nCookie: SID=abc\r\n\r\n' % host
+        g['nodes'] = [{'id': 'n1', 'type': 'request', 'name': '목록', 'x': 0, 'y': 100, 'raw': '', 'base': base, 'slots': {}},
+                      {'id': 'n3', 'type': 'request', 'name': '파일', 'x': 600, 'y': 100, 'raw': '', 'base': base, 'slots': {}}]
+        rl = sc.call('/api/flow/read', {'flow': g, 'node': 'n1', 'raw': L, 'base': base})
+        g['nodes'][0].update(raw=rl['raw'], slots={})
+        rd = sc.call('/api/flow/read', {'flow': g, 'node': 'n3', 'raw': D, 'base': base})
+        g['nodes'][1].update(raw=rd['raw'], slots={by_name(rd['slots'])['id']['code']: {'src': 'expr', 'expr': '{{n2:id}}'}})
+        out_dir = os.path.join(tmp, 'pick_out')
+        g['nodes'] += [{'id': 'n2', 'type': 'split', 'name': '항목', 'x': 300, 'y': 100, 'mode': 'json', 'path': 'items'},
+                       {'id': 'n5', 'type': 'dedupe', 'name': '중복', 'x': 450, 'y': 100, 'key': '{{n2:id}}'},
+                       {'id': 'n4', 'type': 'save', 'name': '저장', 'x': 900, 'y': 100, 'as': 'file', 'folder': 'f',
+                        'out_dir': out_dir.replace(os.sep, '/') + '/{{n2:id}}'}]
+        g['edges'] = [['n1', 'n2'], ['n2', 'n5'], ['n5', 'n3'], ['n3', 'n4']]
+        g = sc.call('/api/flow/save', {'flow': g})['flow']
+        t = sc.call('/api/flow/test', {'flow': g, 'pick': {'node': 'n2', 'index': 1}})
+        s3 = t['samples'].get('n3') or {}
+        check('파일 응답: 종류 file·서버가 준 한글 이름·본문 글자는 비움', s3.get('body') == 'file' and s3.get('fname') == '보고서_2.pdf'
+              and s3.get('text') == '' and s3.get('kept'), (t.get('error'), s3.get('body'), s3.get('fname'), s3.get('kept')))
+        sc.conn.request('GET', '/api/flow/body?id=%s&node=n3' % g['id'], headers={'Host': '127.0.0.1:%d' % sc.port})
+        r = sc.conn.getresponse()
+        data, cd = r.read(), r.getheader('Content-Disposition') or ''
+        check('테스트 응답 파일 내려받기(원본 그대로, 이름 유지)', r.status == 200 and data.endswith(b'file 2')
+              and urllib.parse.quote('보고서_2.pdf') in cd, (r.status, data[-10:], cd))
+        row = (t['samples'].get('n4') or {}).get('rows', [{}])[0]
+        want = os.path.join(out_dir, '2', '보고서_2.pdf')
+        check('저장 테스트: 내보낼 경로만 보여 주고 쓰지 않음', os.path.normpath(row.get('내보낼 파일', '').split('  (')[0]) == os.path.normpath(want)
+              and not os.path.exists(want), (row.get('내보낼 파일'), want))
+        box.reset()
+        st = sc.run(g['id'], 'full')[1]
+        files = sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else []
+        check('실행: 항목마다 폴더에 서버가 준 이름으로 파일을 씀', st['stats']['saved'] == 10 and len(files) == 10
+              and os.path.isfile(want) and open(want, 'rb').read().endswith(b'file 2'), (st['stats'], files[:3]))
+        w = ev.write_unique(want, b'other')
+        check('같은 이름에 다른 내용이면 "이름 (2)"로', w and w.endswith('보고서_2 (2).pdf') and ev.write_unique(want, open(want, 'rb').read()) is None, w)
+    finally:
+        sc.close()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='evflow_')
     try:
@@ -1947,6 +2037,7 @@ def main():
         test_review6(tmp)
         test_rename3(tmp)
         test_feat5(tmp)
+        test_pick(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     ok = sum(RESULTS)

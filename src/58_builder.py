@@ -14,6 +14,22 @@ SAVE_MODES = ('eml', 'file')    # 받은 것을 메일 원문으로 해석해 �
 _SIZE_NAME_RE = re.compile(r'^(size|limit|rows|count|cnt|pagesize|page_size|perpage|per_page|listcount|list_count|num)$', re.I)
 
 
+def guess_scheme(host, headers):
+    """Burp 원문에는 http·https가 없다. 포트 80·8080이거나, 같은 호스트를 가리키는 Origin·Referer가 http://면 http로 본다.
+    그 밖에는 https(대부분의 웹메일)."""
+    h = (host or '').strip().lower()
+    if h.endswith(':80') or h.endswith(':8080'):
+        return 'http'
+    if h.endswith(':443'):
+        return 'https'
+    for name in ('origin', 'referer'):
+        v = (hget(headers, name) or '').strip().lower()
+        m = re.match(r'^(https?)://([^/]+)', v)
+        if m and m.group(2) == h:
+            return m.group(1)
+    return 'https'
+
+
 def exch_from_text(text, base=''):
     """붙여 넣은 요청(Burp 요청 원문 또는 브라우저의 Copy as cURL)을 Exch로.
 
@@ -40,7 +56,7 @@ def exch_from_text(text, base=''):
         host = hget(headers, 'host')
         if not host and not base:
             raise EVError('요청에 Host 줄이 없습니다. 주소 칸에 https://호스트 를 적어 주세요.')
-        origin = 'https://' + host
+        origin = guess_scheme(host, headers) + '://' + host
     if base:
         origin = base.rstrip('/')
     if not re.match(r'^https?://[^/\s]+$', origin):

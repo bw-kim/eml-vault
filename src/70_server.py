@@ -519,7 +519,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def h_POST_api_flow_test(self, q):
         b = self._json_body()
-        return self.app.flows.test(b.get('flow') or {}, b.get('upto') or None)
+        return self.app.flows.test(b.get('flow') or {}, b.get('upto') or None, b.get('pick') or None)
+
+    def h_GET_api_flow_body(self, q):
+        data, name = self.app.flows.test_body(self._q(q, 'id'), self._q(q, 'node'))
+        self._send(200, data, 'application/octet-stream',
+                   {'Content-Disposition': content_disposition(safe_name(name, 150, 'response'))})
 
     def h_GET_api_flow_compare(self, q):
         return self.app.flows.compare(self._q(q, 'id'))

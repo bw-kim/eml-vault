@@ -91,8 +91,8 @@ def test_json(tmp):
         # 블록 1
         d = sc.call('/api/build/read', {'text': raw(rec, 0), 'kind': 'list'})
         s = by_name(d['slots'])
-        check('블록1: 붙여 넣은 요청을 읽고 쿠키를 세션으로(주소는 https로 어림잡음)', d['login'] and d['session_used']
-              and sc.app.session.is_set() and d['method'] == 'POST' and d['base'] == 'https://127.0.0.1:%d' % port, d['base'])
+        check('블록1: 붙여 넣은 요청을 읽고 쿠키를 세션으로(주소는 같은 호스트 Origin·Referer를 보고 http로 어림잡음)', d['login'] and d['session_used']
+              and sc.app.session.is_set() and d['method'] == 'POST' and d['base'] == 'http://127.0.0.1:%d' % port, d['base'])
         check('블록1: 쪽·편지함 자리를 어림잡음', s['page']['role'] == 'page' and s['folder']['role'] == 'folder'
               and s['size']['role'] == 'keep', [(k, v['role']) for k, v in s.items()])
         spec = {'base': 'http://127.0.0.1:%d' % port,

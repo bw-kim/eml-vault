@@ -2983,7 +2983,7 @@ def explain_net_error(e):
     if any(x in low for x in ('unsafe_legacy_renegotiation', 'handshake_failure', 'unsupported_protocol',
                               'dh_key_too_small', 'wrong_version_number', 'no protocols available',
                               'sslv3_alert', 'tlsv1_alert')):
-        return ('TLS 연결에 실패했습니다. http 주소인데 https로 보냈는지(요청 노드의 "주소 앞부분") 먼저 확인하세요. '
+        return ('TLS 연결에 실패했습니다. http 서버인데 https로 보냈는지(요청 노드의 "기본 URL") 먼저 확인하세요. '
                 '오래된 서버라면 프로젝트 탭 아래 "HTTP 설정"에서 "구형 TLS 서버 허용"을 켜세요(예전 규칙은 http.tls_legacy를 true로). (%s)' % s)
     if 'getaddrinfo' in low or 'name or service not known' in low or '11001' in low:
         return '호스트 이름을 찾지 못했습니다. 주소(요청의 Host·주소 앞부분)를 확인하세요. (%s)' % s
@@ -4856,6 +4856,22 @@ SAVE_MODES = ('eml', 'file')    # 받은 것을 메일 원문으로 해석해 �
 _SIZE_NAME_RE = re.compile(r'^(size|limit|rows|count|cnt|pagesize|page_size|perpage|per_page|listcount|list_count|num)$', re.I)
 
 
+def guess_scheme(host, headers):
+    """Burp 원문에는 http·https가 없다. 포트 80·8080이거나, 같은 호스트를 가리키는 Origin·Referer가 http://면 http로 본다.
+    그 밖에는 https(대부분의 웹메일)."""
+    h = (host or '').strip().lower()
+    if h.endswith(':80') or h.endswith(':8080'):
+        return 'http'
+    if h.endswith(':443'):
+        return 'https'
+    for name in ('origin', 'referer'):
+        v = (hget(headers, name) or '').strip().lower()
+        m = re.match(r'^(https?)://([^/]+)', v)
+        if m and m.group(2) == h:
+            return m.group(1)
+    return 'https'
+
+
 def exch_from_text(text, base=''):
     """붙여 넣은 요청(Burp 요청 원문 또는 브라우저의 Copy as cURL)을 Exch로.
 
@@ -4882,7 +4898,7 @@ def exch_from_text(text, base=''):
         host = hget(headers, 'host')
         if not host and not base:
             raise EVError('요청에 Host 줄이 없습니다. 주소 칸에 https://호스트 를 적어 주세요.')
-        origin = 'https://' + host
+        origin = guess_scheme(host, headers) + '://' + host
     if base:
         origin = base.rstrip('/')
     if not re.match(r'^https?://[^/\s]+$', origin):
@@ -6017,7 +6033,8 @@ def login_markers_of(flow):
     if m is None:
         return list(LOGIN_MARKERS)
     return [str(x) for x in m if str(x).strip()]
-SAMPLE_ROWS = 50
+SAMPLE_ROWS = 300     # 테스트 결과에 담는 항목 행 수(왼쪽 표에서 행을 골라 테스트하려고 넉넉히)
+TEST_BODY_MAX = 50 * 1024 * 1024     # 테스트 응답을 내려받을 수 있게 들고 있는 크기 상한
 SAMPLE_TEXT = 60000     # 테스트 결과로 화면에 보내는 응답 글자 수
 
 
@@ -6233,6 +6250,37 @@ def eml_in_json(data, path=''):
         if best is None or len(got[0]) > len(best[0]):
             best = got
     return best
+
+
+_TEXT_CT_RE = re.compile(r'(text/|json|xml|javascript|ecmascript|x-www-form-urlencoded)', re.I)
+
+
+def body_kind(resp):
+    """응답 본문의 종류: 'eml'(메일 원문) 'json' 'html' 'text' 'file'(그 밖의 파일·내려받기)."""
+    data = resp.body or b''
+    ct = (resp.ctype or '').lower()
+    cd = (hget(resp.headers, 'content-disposition') or '').lower()
+    if data and looks_like_eml(data):
+        return 'eml'
+    if 'attachment' in cd or 'filename' in cd or b'\x00' in data[:4000]:
+        return 'file'
+    if ct and not _TEXT_CT_RE.search(ct):
+        return 'file'           # image/ application/pdf application/zip octet-stream …
+    head = data[:200].lstrip(b'\xef\xbb\xbf \t\r\n')
+    if 'json' in ct or head[:1] in (b'{', b'['):
+        return 'json'
+    if 'html' in ct or re.search(br'(?i)<html|<!doctype html|<body', data[:4000]):
+        return 'html'
+    return 'text'
+
+
+def resp_file_name(resp):
+    """응답을 파일로 받을 때의 이름: 서버가 준 이름(Content-Disposition), 없으면 주소 끝 이름, 그것도 없으면 ''."""
+    n = cd_filename(resp.headers).strip()
+    if not n:
+        tail = urllib.parse.unquote(urllib.parse.urlsplit(resp.url or '').path.rstrip('/').rsplit('/', 1)[-1])
+        n = tail if '.' in tail else ''
+    return n.replace('\\', '_').replace('/', '_').strip()
 
 
 class FResp(object):
@@ -6526,10 +6574,32 @@ def flow_node_refs(node):
     return out
 
 
+def write_unique(path, data):
+    """path에 쓴다. 같은 이름이 있으면: 내용이 같으면 그대로 두고(None), 다르면 '이름 (2).확장자'처럼 새 이름으로."""
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    base, ext = os.path.splitext(path)
+    p, i = path, 1
+    while os.path.exists(p):
+        try:
+            with open(p, 'rb') as fp:
+                if fp.read() == data:
+                    return None
+        except (IOError, OSError):
+            pass
+        i += 1
+        p = '%s (%d)%s' % (base, i, ext)
+    with open(p + '.part', 'wb') as fp:
+        fp.write(data)
+    os.replace(p + '.part', p)
+    return p
+
+
 class FlowRun(object):
     """프로젝트 한 번 돌리기. test=True면 시험(요청·저장 노드는 첫 항목만, 보관함에 저장하지 않음)."""
 
-    def __init__(self, app, flow, mode='quick', test=False, upto=None, max_new=0, log=None, stop=None):
+    def __init__(self, app, flow, mode='quick', test=False, upto=None, max_new=0, log=None, stop=None, pick=None):
         self.app = app
         self.store = app.store
         self.flow = flow
@@ -6579,6 +6649,10 @@ class FlowRun(object):
         self._tvars = {}                # 테스트: 요청 노드마다 첫 항목으로 만든 요청(항목이 달라도 같은 요청인지 보려고)
         self.ncount =OrderedDict((k, {'in': 0, 'out': 0, 'fail': 0}) for k in self.nodes)
         self.samples = OrderedDict()
+        self.bodies = {}                # 테스트: 요청 노드 id -> (응답 본문, 파일 이름, 형식) — 화면에서 내려받기
+        # 테스트: 항목 추출 노드의 몇 번째 항목(0부터)만 다음 노드로 보낼지 (노드 id, 번호)
+        self.pick = (str(pick.get('node') or ''), int(pick.get('index') or 0)) if test and isinstance(pick, dict) else None
+        self._pickn = -1
         self.prefix = flow.get('key_prefix') if flow.get('key_prefix') is not None else flow.get('id', '') + '|'
         self.http = OrderedDict(FLOW_HTTP_DEFAULT)
         self.http.update(flow.get('http') or {})
@@ -6788,9 +6862,13 @@ class FlowRun(object):
             for out in fn(node, item):
                 self.ncount[nid]['out'] += 1
                 if sm is not None:
-                    self._record(sm, out.vals[nid])
+                    self._record(sm, out.vals[nid], nid)
                 if nid == self.upto:
                     continue
+                if self.pick and nid == self.pick[0]:
+                    self._pickn += 1
+                    if self._pickn != self.pick[1]:
+                        continue        # 테스트: 고른 행만 다음 노드로
                 for k in self.kids[nid]:
                     if out.port is not None and self.port.get((nid, k), out.port) != out.port:
                         continue
@@ -6845,21 +6923,32 @@ class FlowRun(object):
             sm = self.samples[nid] = OrderedDict([('kind', ''), ('in', 0), ('out', 0), ('error', '')])
         return sm
 
-    def _record(self, sm, out):
+    def _record(self, sm, out, nid=None):
         sm['out'] += 1
         if isinstance(out, FResp):
             if sm['kind'] == 'resp':
                 return
             r = out.resp
-            text = out.text()
-            obj = out.json()
+            bk = body_kind(r)
+            fname = resp_file_name(r)
+            if nid and len(r.body) <= TEST_BODY_MAX:
+                self.bodies[nid] = (r.body, fname, r.ctype or '')
+            if bk == 'file':
+                text, obj = '', None
+            else:
+                text = out.text()
+                obj = out.json()
             jtext, jkeep = '', 0
             if obj is not None and len(text) > SAMPLE_TEXT:
                 jtext, jkeep = prune_json_text(obj, SAMPLE_TEXT)
             sm.update(kind='resp', method=out.method, status=r.status, url=r.url, ctype=r.ctype,
                       size=len(r.body), page=out.page, used=out.used, labels=out.labels, text=text[:SAMPLE_TEXT],
                       cut=len(text) > SAMPLE_TEXT, json=obj is not None, jtext=jtext, jkeep=jkeep,
-                      headers=[[k, v] for k, v in r.headers][:60])
+                      headers=[[k, v] for k, v in r.headers][:60], body=bk, fname=fname,
+                      fext=os.path.splitext(fname)[1].lower() or file_ext(r.ctype, r.url, r.body), kept=bool(nid) and len(r.body) <= TEST_BODY_MAX)
+            if bk == 'file':
+                sm['arrays'], sm['guesses'], sm['totals'] = [], [], []
+                return
             try:
                 d = describe_list_response(out.exch())
                 sm['arrays'] = d['arrays'][:12]
@@ -7418,6 +7507,7 @@ class FlowRun(object):
             self.totals[tkey]['seen'] += n
         if self.test:
             self._sm(node['id'])['order'] = src.order
+            self._sm(node['id'])['picked'] = self.pick[1] if self.pick and self.pick[0] == node['id'] else 0
         if n >= SPLIT_MAX and not self.test:
             self._warn('[%s] 한 응답의 항목이 %d개를 넘어 앞의 %d개만 처리했습니다. 한 페이지에 받는 건수를 줄여 주세요.'
                        % (node_label(node), SPLIT_MAX, SPLIT_MAX))
@@ -7680,6 +7770,25 @@ class FlowRun(object):
 
     # ---- 저장
 
+    def _out_path(self, node, item, resp, data, is_eml, rid):
+        """저장 노드의 '내보낼 폴더'에 쓸 전체 경로. 폴더를 비우면 ''(보관함에만 저장)."""
+        d = self.render(node.get('out_dir') or '', item, strict=False).strip().strip('"')
+        if not d:
+            return ''
+        d = os.path.expandvars(os.path.expanduser(d))
+        if not os.path.isabs(d):
+            d = os.path.join(self.app.data_dir, d)
+        ext = '.eml' if is_eml else file_ext(resp.ctype, resp.url, data)
+        name = self.render(node.get('out_name') or '', item, strict=False).strip()
+        if not name:
+            name = resp_file_name(resp) if not is_eml else ''
+        if not name:
+            name = rid or ('response_' + hashlib.sha1(data).hexdigest()[:10])
+        name = safe_name(name, 150, 'response')
+        if not os.path.splitext(name)[1]:
+            name += ext
+        return os.path.normpath(os.path.join(d, name))
+
     def _n_save(self, node, item):
         if self.test and node['id'] in self._once:
             return
@@ -7714,6 +7823,7 @@ class FlowRun(object):
             self._guard_same_content(data, rkey, meta, is_eml)
         ctype, url = src.resp.ctype, src.resp.url
         self._once.add(node['id'])
+        out_path = self._out_path(node, item, src.resp, data, is_eml, rid)
         if self.test:
             info = parse_eml(data) if is_eml else file_info(data, ctype, url, meta)
             out = OrderedDict([('저장 형식', '메일(eml)' if is_eml else '파일'),
@@ -7721,6 +7831,8 @@ class FlowRun(object):
                                ('제목', info['subject']), ('보낸사람', info['sender'] or info['from_name']),
                                ('날짜', info['date_local'] or '(받은 시각)'), ('폴더', folder),
                                ('크기', human_size(len(data))), ('키', rid or '(없음 — 중복 제거 노드가 없음)')])
+            if out_path:
+                out['내보낼 파일'] = out_path + ('  (같은 이름이 있으면 뒤에 (2) 등을 붙임)' if os.path.exists(out_path) else '')
             if found:
                 out['꺼낸 곳'] = 'JSON %s (%s)' % (found[1], found[2])
                 self._sm(node['id'])['inner'] = found[1]
@@ -7735,6 +7847,13 @@ class FlowRun(object):
             raise
         except Exception as e:      # 디스크·백신 잠금·경로 길이·깨진 메일 등: 이 항목만 실패로 남기고 계속
             raise FlowItemError('보관함에 저장하지 못했습니다: %s' % e)
+        if out_path:
+            try:
+                written = write_unique(out_path, data)
+            except (IOError, OSError) as e:
+                raise FlowItemError('내보낼 폴더에 쓰지 못했습니다(%s): %s' % (out_path, e))
+            if written:
+                self.log('  → 파일: %s' % written)
         for tr in item.track:
             tr['saved'] = True
         if is_new:
@@ -8345,6 +8464,7 @@ class FlowBook(object):
         self.lock = threading.RLock()
         self.sess = {}          # 프로젝트 id -> {호스트: Session}
         self.samples = {}       # 프로젝트 id -> {노드 id: 시험 결과}
+        self.bodies = {}        # 프로젝트 id -> {요청 노드 id: (테스트 응답 본문, 파일 이름, 형식)}
         self.notes = {}         # 프로젝트 id -> 세션 파일을 못 읽은 까닭
         self._sched = None
         prog = os.path.dirname(os.path.abspath(sys.argv[0] or '.'))
@@ -8836,8 +8956,9 @@ class FlowBook(object):
                 except (EVError, IOError, OSError):
                     pass
 
-    def test(self, flow, upto=None):
-        """화면의 '테스트': 저장하지 않은 프로젝트 그대로, 첫 항목만으로 돌려 노드마다 결과를 돌려준다."""
+    def test(self, flow, upto=None, pick=None):
+        """화면의 '테스트': 저장하지 않은 프로젝트 그대로, 첫 항목만으로 돌려 노드마다 결과를 돌려준다.
+        pick={'node': 항목 추출 노드, 'index': 번호}면 그 노드의 그 행만 다음 노드로 보낸다(왼쪽 표에서 행을 골라 테스트)."""
         f = normalize_flow(flow)
         lines = []
         wsw = []
@@ -8846,7 +8967,7 @@ class FlowBook(object):
                             log=lambda m, level='info': wsw.append(m.strip(' ⚠')) if level == 'warn' else None)
         except EVError:
             pass
-        run = FlowRun(self.app, f, test=True, upto=upto, log=lambda m, level='info': lines.append([level, m]))
+        run = FlowRun(self.app, f, test=True, upto=upto, pick=pick, log=lambda m, level='info': lines.append([level, m]))
         run.warnings.extend(wsw)
         error = ''
         try:
@@ -8855,14 +8976,30 @@ class FlowBook(object):
             error = str(e)
         except EVError as e:
             error = str(e)
+        if not error and run.pick and run.pick[0] in run.samples and run.samples[run.pick[0]]['out'] <= run.pick[1]:
+            error = '[%s] %d번째 행이 없습니다(항목 %d개).' % (node_label(run.nodes[run.pick[0]]), run.pick[1] + 1,
+                                                       run.samples[run.pick[0]]['out'])
         keep = self.samples.setdefault(f['id'], {})
+        bodies = self.bodies.setdefault(f['id'], {})
         for nid, sm in run.samples.items():
             keep[nid] = sm
+            bodies.pop(nid, None)
+        bodies.update(run.bodies)
         for nid in list(keep):
             if nid not in run.nodes:
                 keep.pop(nid, None)
         return {'samples': run.samples, 'stats': run.stats, 'error': error, 'ran': list(run.samples.keys()),
                 'warnings': run.warnings + run.incomplete}
+
+    def test_body(self, fid, nid):
+        """마지막 테스트에서 그 요청 노드가 받은 응답 본문 (데이터, 파일 이름)."""
+        b = (self.bodies.get(fid) or {}).get(nid)
+        if not b:
+            raise EVError('그 노드의 테스트 응답이 없습니다. 먼저 테스트하세요.')
+        data, name, ctype = b
+        if not name:
+            name = '%s_response%s' % (nid, file_ext(ctype, '', data))
+        return data, name
 
     # ---- 대조표(수집 이력 대조)
 
@@ -9638,7 +9775,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def h_POST_api_flow_test(self, q):
         b = self._json_body()
-        return self.app.flows.test(b.get('flow') or {}, b.get('upto') or None)
+        return self.app.flows.test(b.get('flow') or {}, b.get('upto') or None, b.get('pick') or None)
+
+    def h_GET_api_flow_body(self, q):
+        data, name = self.app.flows.test_body(self._q(q, 'id'), self._q(q, 'node'))
+        self._send(200, data, 'application/octet-stream',
+                   {'Content-Disposition': content_disposition(safe_name(name, 150, 'response'))})
 
     def h_GET_api_flow_compare(self, q):
         return self.app.flows.compare(self._q(q, 'id'))
@@ -9888,6 +10030,8 @@ main{flex:1;min-height:0;display:flex}
 button,input,select,textarea{font:inherit;color:inherit}
 button{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:5px 12px;cursor:pointer;white-space:nowrap}
 button:hover{border-color:var(--accent)}
+a.btn{display:inline-block;border:1px solid var(--accent);background:var(--accent-bg);border-radius:6px;padding:5px 12px;color:inherit;text-decoration:none;white-space:nowrap}
+.badge{display:inline-block;font-size:11px;padding:0 6px;border-radius:9px;background:var(--accent-bg);color:var(--accent)}
 button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
 @media (prefers-color-scheme:dark){button.pri{color:#10141a}}
 button:disabled{opacity:.5;cursor:default}
@@ -10108,6 +10252,10 @@ input.kblit{padding:3px 4px;font-family:Consolas,monospace;text-align:center;wid
 .kbprev td{font-family:Consolas,monospace}.kbprev td:first-child{width:46px}
 .kbadv{margin-top:8px}.kbadv summary{cursor:pointer}
 .itbl td,.itbl th{max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.itbl tr.picked td{background:var(--mark)}.itbl td.nowrap{white-space:nowrap}
+button.rowtry{padding:0 5px;font-size:11px;line-height:16px}
+.rownav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0}
+.filebox{border:1px solid var(--line);border-radius:6px;padding:10px;margin:6px 0;background:var(--code)}
 .kv td:first-child{color:var(--muted);width:90px}
 .kv td{white-space:normal;word-break:break-all}
 @media (max-width:1100px){.panes{grid-template-columns:1fr;grid-auto-rows:max-content;overflow:auto}.pane{min-height:auto;overflow:visible;border-right:0;border-bottom:1px solid var(--line)}
@@ -10975,7 +11123,7 @@ function nodeSummary(n){
   }
   if (n.type === 'split') return (n.mode || 'json') === 'json' ? '배열 ' + (n.path || '(최상위)') + ' 항목별' : '정규식 ' + (n.pattern || '(비어 있음)');
   if (n.type === 'dedupe') return '키 ' + (n.key ? keyHuman(n.key) : '(미설정)');
-  if (n.type === 'save') return ({auto: '자동', eml: '메일(eml)만', file: '파일로'}[n.as || 'auto'] || '') + (n.inner ? ' · JSON ' + n.inner : '') + ' · 폴더 ' + (n.folder || '{{flow}}');
+  if (n.type === 'save') return ({auto: '자동', eml: '메일(eml)만', file: '파일로'}[n.as || 'auto'] || '') + (n.inner ? ' · JSON ' + n.inner : '') + ' · 폴더 ' + (n.folder || '{{flow}}') + (n.out_dir ? ' · 파일 → ' + n.out_dir : '');
   if (n.type === 'note') return (n.text || '').split('\n')[0];
   if (n.type === 'if'){
     const op = n.op || 'eq', name = (IF_OPS.find(x => x[0] === op) || [op, op])[1];
@@ -12289,19 +12437,36 @@ function jsonTree(nid, obj, pick){
   }
   return h('div', {class: 'jtree'}, node(null, obj, '', 0));
 }
+const BODY_KIND = {eml: '메일 원문(eml)', json: 'JSON', html: 'HTML 본문', text: '글자 본문', file: '파일'};
+function fileBox(nid, sm){
+  const name = sm.fname || (nid + '_response' + (sm.fext || ''));
+  return h('div', {class: 'filebox'},
+    h('div', null, h('b', {text: '파일 응답'}), ' ', h('span', {text: name})),
+    h('div', {class: 'small muted', text: (sm.ctype || '형식 모름') + ' · ' + fsize(sm.size) + ' · 확장자 ' + (sm.fext || '?')
+      + (sm.fname ? ' · 이름은 서버가 준 것' : '')}),
+    sm.kept ? h('div', {class: 'row'}, h('a', {class: 'btn', href: '/api/flow/body?id=' + encodeURIComponent(F.flow.id) + '&node=' + encodeURIComponent(nid),
+      text: '이 응답 파일 내려받기'}), h('span', {class: 'small muted', text: '브라우저의 다운로드 폴더로 받습니다.'}))
+      : h('div', {class: 'small muted', text: '파일이 커서 테스트에서는 내려받기를 할 수 없습니다.'}),
+    h('div', {class: 'small muted', text: '실행할 때 정한 폴더에 파일로 받으려면 이 노드 뒤에 "저장" 노드를 두고 "내보낼 폴더"를 적으세요.'}));
+}
 function respView(nid, sm, pick){
   const obj = sm.json ? parseJson(sm.jtext || sm.text || '') : undefined;
   const views = [];
+  if (sm.body === 'file') views.push(['file', '파일']);
   if (obj !== undefined) views.push(['tree', 'JSON']);
-  views.push(['text', '원문'], ['head', '헤더·요청값']);
+  if (sm.body !== 'file') views.push(['text', '원문']);
+  views.push(['head', '헤더·요청값']);
   const v = views.some(x => x[0] === VIEW[nid]) ? VIEW[nid] : views[0][0];
   const me = fnode(ED.id) || {};
   const out = [
     h('div', {class: 'rtop'}, h('b', {text: (sm.method || '') + ' ' + sm.status}), ' ',
+      sm.body ? h('span', {class: 'badge', text: BODY_KIND[sm.body] || sm.body}) : null, ' ',
       h('span', {class: 'muted', text: fsize(sm.size) + ' · ' + (sm.ctype || '형식 모름') + (sm.page ? ' · ' + sm.page + '페이지' : '')}),
       h('div', {class: 'small url', title: sm.url, text: sm.url})),
     h('div', {class: 'vtabs'}, views.map(x => h('button', {class: x[0] === v ? 'on' : '', text: x[1], onclick: () => { VIEW[nid] = x[0]; renderIn(); renderOut(); }})))];
-  if (v === 'tree'){
+  if (v === 'file'){
+    out.push(fileBox(nid, sm));
+  } else if (v === 'tree'){
     if (pick && me.type === 'split' && (sm.arrays || []).length)
       out.push(h('div', null, h('div', {class: 'small muted', text: '배열 후보'}),
         sm.arrays.map(a => h('button', {class: 'cand pv' + ((me.mode || 'json') === 'json' && (me.path || '') === a.path ? ' on' : ''),
@@ -12344,7 +12509,9 @@ function respView(nid, sm, pick){
 function itemsView(nid, sm, pick){
   const fs = (sm.fields || []).filter(f => f !== '_index');
   const rows = sm.rows || [];
-  const head = h('div', {class: 'small muted', text: (sm.out || rows.length) + '개' + (rows.length < sm.out ? ' 중 앞의 ' + rows.length + '개' : '') + (pick ? ' — 셀을 누르면 그 필드를 사용합니다' : '')});
+  const canTry = pick && !!ED.id && (fnode(nid) || {}).type === 'split' && ancestors(ED.id).indexOf(nid) >= 0;
+  const head = h('div', {class: 'small muted', text: (sm.out || rows.length) + '개' + (rows.length < sm.out ? ' 중 앞의 ' + rows.length + '개' : '')
+    + (pick ? ' — 셀을 누르면 그 필드를 사용합니다' : '') + (canTry ? ' · ▶를 누르면 그 행 값으로 ' + ED.id + '을 테스트합니다(노란 행이 마지막에 쓴 행)' : '')});
   if (rows.length === 1){
     return h('div', null, head, h('table', {class: 'kv'}, fs.map(f => {
       const v = rows[0][f] == null ? '' : String(rows[0][f]);
@@ -12355,7 +12522,9 @@ function itemsView(nid, sm, pick){
   return h('div', null, head, h('div', {class: 'tablewrap', style: 'max-height:none'}, h('table', {class: 'itbl'},
     h('tr', null, h('th', {text: '#'}), fs.map(f => h('th', {class: pick ? 'pv' : '', title: pick ? '{{' + nid + ':' + f + '}}' : null,
       'data-pick': pickAttr(pick, {nid: nid, kind: 'field', path: f}), text: f}))),
-    rows.map((r, i) => h('tr', null, h('td', {class: 'muted', text: r._index != null ? r._index : i}), fs.map(f => {
+    rows.map((r, i) => h('tr', {class: pick && sm.picked === i ? 'picked' : null, 'data-row': i},
+      h('td', {class: 'muted nowrap'}, canTry ? h('button', {class: 'rowtry', title: '이 행 값으로 ' + ED.id + ' 테스트',
+        text: '▶', onclick: e => { e.stopPropagation(); testRow(nid, i); }}) : null, ' ' + (r._index != null ? r._index : i)), fs.map(f => {
       const v = r[f] == null ? '' : String(r[f]);
       return h('td', {class: pick ? 'pv' : '', title: v.length > 40 ? v : null, 'data-pick': pickAttr(pick, {nid: nid, kind: 'field', path: f, value: v}), text: cut(v, 60)});
     }))))));
@@ -12395,6 +12564,7 @@ function renderIn(){
   setKids(box,
     h('div', {class: 'phead'}, h('b', {text: '입력'}), sel,
       h('button', {text: '이전 노드까지 테스트', title: '이 노드 직전까지 실행해 값을 확인합니다', onclick: () => runTest(parentOf(ED.id))})),
+    (fnode(ED.src) || {}).type === 'split' ? rowNav(ED.src) : null,
     sm ? sampleView(ED.src, sm, true)
        : h('div', {class: 'muted pad', text: '아직 테스트하지 않았습니다. "이전 노드까지 테스트"를 누르면 이 노드 직전까지 실행해 값을 보여 줍니다.'}));
 }
@@ -12492,7 +12662,9 @@ function renderOut(){
   const n = fnode(ED.id), sm = F.samples[ED.id];
   const how = {request: '다음 노드에서 {{' + n.id + ':json:경로}} · {{' + n.id + ':header:이름}} · {{' + n.id + ':cookie:이름}}',
     split: '다음 노드에서 {{' + n.id + ':필드}}', dedupe: '신규 항목만 다음 노드로 전달됩니다', save: '실행할 때 대상 응답을 보관함에 저장합니다'}[n.type];
+  const sp = n.type !== 'split' ? splitAbove(ED.id) : null;
   setKids($('fedout'), h('div', {class: 'phead'}, h('b', {text: '출력'}), h('span', {class: 'small muted', text: how})),
+    sp && sm ? rowNav(sp) : null,
     sm ? sampleView(ED.id, sm, false)
        : h('div', {class: 'muted pad', text: '아직 테스트하지 않았습니다. 위의 "▶ 이 노드까지 테스트"를 누르세요.'}),
     n.type === 'dedupe' ? compareView(ED.id) : null);
@@ -12768,11 +12940,11 @@ function setRequest(n){
   ta.addEventListener('blur', () => { if (ED.rawDirty) doRead(n, true); });
   ED.rawEl = ta;
   ED.baseEl = bindInput(n, 'base', {placeholder: 'https://호스트 (원문에 Host가 있으면 비워 둠)', style: 'flex:1;min-width:150px',
-    title: 'Burp 원문에는 http·https가 안 나옵니다. 비워 두면 https로 보냅니다. http면 http://호스트 로 적으세요'});
+    title: 'Burp 원문에는 http·https가 안 나옵니다. 요청 분석 때 포트(80·8080)나 같은 호스트의 Origin·Referer 헤더로 짐작하고, 모르면 https로 둡니다. 틀리면 http://호스트 처럼 고치세요'});
   return h('div', null,
     h('div', {class: 'lbl', text: '요청 원문'}), ta,
     h('div', {class: 'row'},
-      h('button', {class: 'pri', text: '원문 다시 읽기', title: '이전 노드를 테스트한 뒤 누르면 원문의 값이 이전 노드의 어느 값과 같은지 찾아 연결해 줍니다', onclick: () => doRead(n, true)}),
+      h('button', {class: 'pri', text: '요청 분석', title: '이전 노드를 테스트한 뒤 누르면 원문의 값이 이전 노드의 어느 값과 같은지 찾아 연결해 줍니다', onclick: () => doRead(n, true)}),
       h('span', {class: 'small muted', text: '기본 URL'}), ED.baseEl),
     h('div', {id: 'edhdr'}, hdrNote(n)),
     h('div', {id: 'edread'}),
@@ -13317,6 +13489,12 @@ function setSave(n){
     h('div', null, fsug.map(s => h('button', {class: 'cand' + ((n.folder || '{{flow}}') === s.expr ? ' on' : ''), text: s.text, title: s.expr,
       onclick: () => { n.folder = s.expr; dirty(); refreshCard(n.id); renderSet(); }}))),
     h('div', {class: 'small muted', text: '검색 화면의 "편지함"으로 보입니다. {{flow}}는 프로젝트 이름, {{n1:label:파라미터}}는 "값마다 반복"에 적은 이름입니다.'}),
+    h('div', {class: 'lbl', text: '파일로도 받기 — 비우면 보관함에만 저장합니다'}),
+    row('내보낼 폴더', bindInput(n, 'out_dir', {class: 'armable', placeholder: '예: D:/메일받기/{{date}}', style: 'flex:1;font-family:Consolas,monospace'})),
+    row('파일 이름', bindInput(n, 'out_name', {class: 'armable', placeholder: '비우면 서버가 준 이름, 없으면 키 (예: {{n2:subject}})', style: 'flex:1'})),
+    h('div', {class: 'small muted', text: '응답 원본을 이 폴더에 파일로 씁니다. 확장자가 없으면 형식에 맞춰 붙이고, 같은 이름의 다른 파일이 있으면 "이름 (2)"로 씁니다. '
+      + '폴더가 없으면 만듭니다. 상대 경로는 보관함 데이터 폴더 아래입니다. 테스트에서는 쓰지 않고 출력에 경로만 보여 줍니다. '
+      + '경로에 {{…}}를 쓸 때는 구분자를 / 로 쓰세요(\\ 바로 뒤의 {{는 글자로 봅니다).'}),
     h('div', {class: 'lbl', text: '색인에 쓸 값 — 비우면 메일은 헤더에서, 파일은 앞 항목의 값에서 짐작합니다'}),
     row('제목', bindInput(n, 'subject', {class: 'armable', placeholder: '예: {{n2:title}}', style: 'flex:1'})),
     row('보낸사람', bindInput(n, 'from', {class: 'armable', placeholder: '예: {{n2:author}}', style: 'flex:1'})),
@@ -13343,27 +13521,60 @@ function setIf(n){
 }
 
 /* 테스트 */
-async function runTest(upto, head){
+function httpRetryBtn(nid, upto){     // TLS 실패: 그 요청 노드의 기본 URL을 http로 바꿔 다시 테스트(사용자가 눌러야 바꿈)
+  const n = nid ? fnode(nid) : null;
+  if (!n || n.type !== 'request' || /^http:/i.test(n.base || '')) return null;
+  const host = (n.base || '').replace(/^https?:\/\//i, '') || ((n.raw || '').match(/^host:\s*(\S+)/im) || [])[1];
+  if (!host) return null;
+  return h('button', {text: n.id + ' 기본 URL을 http://' + host + ' 로 바꿔 다시 테스트', onclick: async () => {
+    histPush(); n.base = 'http://' + host; dirty(); refreshCard(n.id);
+    if (ED.id === n.id && ED.baseEl) ED.baseEl.value = n.base;
+    await doRead(n, false); runTest(upto);
+  }});
+}
+/* 행 골라 테스트: 항목 추출(sid)의 index번째 행 값으로 지금 열린 노드까지 테스트 */
+function testRow(sid, index){
+  if (!ED.id) return;
+  const n = (F.samples[sid] || {}).out || 0;
+  if (index < 0 || (n && index >= n)){ fmsg(index < 0 ? '첫 행입니다.' : '마지막 행입니다(항목 ' + n + '개).', 'warn'); return; }
+  return runTest(ED.id, (index + 1) + '번째 행 — ', {node: sid, index: index});
+}
+function splitAbove(id){ return ancestors(id).find(a => (fnode(a) || {}).type === 'split') || null; }
+function rowNav(sid){     // ◀ 이전 행 · n / N · 다음 행 ▶
+  const sm = F.samples[sid];
+  if (!sm || sm.kind !== 'items' || !ED.id || ancestors(ED.id).indexOf(sid) < 0) return null;
+  const i = sm.picked || 0, n = sm.out || (sm.rows || []).length;
+  return h('div', {class: 'rownav'},
+    h('button', {text: '◀ 이전 행', disabled: i <= 0, onclick: () => testRow(sid, i - 1)}),
+    h('span', {class: 'small', text: sid + ' ' + (i + 1) + ' / ' + n + '행'}),
+    h('button', {class: 'pri', text: '다음 행 ▶', disabled: i >= n - 1, title: '다음 행 값을 넣어 ' + ED.id + '까지 다시 테스트합니다(앞의 목록 요청도 다시 보냅니다)',
+      onclick: () => testRow(sid, i + 1)}));
+}
+async function runTest(upto, head, pick){
   if (!F.flow) return;
   if (ED.id && ED.rawDirty && !ED.autoTesting) await doRead(fnode(ED.id), true);
   if (refBlock(upto ? [upto].concat(ancestors(upto)) : null)) return;
-  fmsg('테스트 중…', '');
+  fmsg((head || '') + '테스트 중…', '');
   let r;
-  try { r = await post('/api/flow/test', {flow: F.flow, upto: upto || null}); }
+  try { r = await post('/api/flow/test', {flow: F.flow, upto: upto || null, pick: pick || null}); }
   catch (e){ fmsg(e.message, 'err'); return; }
   Object.assign(F.samples, r.samples);
   const s = r.stats, warns = r.warnings || [];
   if (r.error){
-    fmsg(r.error, 'err', /세션|로그인/.test(r.error) ? h('button', {text: '세션 탭 열기', onclick: () => { closeEditor(); showTab('flow'); showBottom('sess'); }}) : null);
+    fmsg(r.error, 'err', /세션|로그인/.test(r.error) ? h('button', {text: '세션 탭 열기', onclick: () => { closeEditor(); showTab('flow'); showBottom('sess'); }})
+      : /TLS 연결에 실패/.test(r.error) ? httpRetryBtn((String(r.error).match(/\[(n\d+)/) || [])[1], upto) : null);
   } else {
     fmsg((head || '') + '테스트 완료 — 요청 ' + s.requests + '회 · 항목 ' + s.items + ' · 신규 ' + s.new + ' · 수집됨 ' + s.known
       + (s.failed ? ' · 실패 ' + s.failed + '(노드의 빨간 글씨)' : '') + '.'
       + (Object.values(r.samples || {}).some(x => x.preview) ? ' 신규가 없어 수집된 첫 항목으로 다음 노드를 미리 봤습니다.' : '')
-      + (warns.length ? '\n\n⚠ 확인 필요:\n· ' + warns.join('\n· ') : ''), warns.length || s.failed ? 'warn' : 'ok');
+      + (warns.length ? '\n\n⚠ 확인 필요:\n· ' + warns.join('\n· ') : ''), warns.length || s.failed ? 'warn' : 'ok',
+      httpRetryBtn(Object.keys(r.samples || {}).find(k => /TLS 연결에 실패/.test((r.samples[k] || {}).error || '')), upto));
   }
   drawCanvas();
   if (ED.id){
     renderIn(); renderOut();
+    const pr = $('fedin').querySelector('tr.picked');
+    if (pr) pr.scrollIntoView({block: 'nearest'});
     const t = (fnode(ED.id) || {}).type;
     if (t === 'split' || t === 'dedupe') renderSet(); else if (t === 'request') renderPaging();
   }

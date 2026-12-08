@@ -159,7 +159,8 @@ def login_markers_of(flow):
     if m is None:
         return list(LOGIN_MARKERS)
     return [str(x) for x in m if str(x).strip()]
-SAMPLE_ROWS = 50
+SAMPLE_ROWS = 300     # 테스트 결과에 담는 항목 행 수(왼쪽 표에서 행을 골라 테스트하려고 넉넉히)
+TEST_BODY_MAX = 50 * 1024 * 1024     # 테스트 응답을 내려받을 수 있게 들고 있는 크기 상한
 SAMPLE_TEXT = 60000     # 테스트 결과로 화면에 보내는 응답 글자 수
 
 
@@ -375,6 +376,37 @@ def eml_in_json(data, path=''):
         if best is None or len(got[0]) > len(best[0]):
             best = got
     return best
+
+
+_TEXT_CT_RE = re.compile(r'(text/|json|xml|javascript|ecmascript|x-www-form-urlencoded)', re.I)
+
+
+def body_kind(resp):
+    """응답 본문의 종류: 'eml'(메일 원문) 'json' 'html' 'text' 'file'(그 밖의 파일·내려받기)."""
+    data = resp.body or b''
+    ct = (resp.ctype or '').lower()
+    cd = (hget(resp.headers, 'content-disposition') or '').lower()
+    if data and looks_like_eml(data):
+        return 'eml'
+    if 'attachment' in cd or 'filename' in cd or b'\x00' in data[:4000]:
+        return 'file'
+    if ct and not _TEXT_CT_RE.search(ct):
+        return 'file'           # image/ application/pdf application/zip octet-stream …
+    head = data[:200].lstrip(b'\xef\xbb\xbf \t\r\n')
+    if 'json' in ct or head[:1] in (b'{', b'['):
+        return 'json'
+    if 'html' in ct or re.search(br'(?i)<html|<!doctype html|<body', data[:4000]):
+        return 'html'
+    return 'text'
+
+
+def resp_file_name(resp):
+    """응답을 파일로 받을 때의 이름: 서버가 준 이름(Content-Disposition), 없으면 주소 끝 이름, 그것도 없으면 ''."""
+    n = cd_filename(resp.headers).strip()
+    if not n:
+        tail = urllib.parse.unquote(urllib.parse.urlsplit(resp.url or '').path.rstrip('/').rsplit('/', 1)[-1])
+        n = tail if '.' in tail else ''
+    return n.replace('\\', '_').replace('/', '_').strip()
 
 
 class FResp(object):
@@ -668,10 +700,32 @@ def flow_node_refs(node):
     return out
 
 
+def write_unique(path, data):
+    """path에 쓴다. 같은 이름이 있으면: 내용이 같으면 그대로 두고(None), 다르면 '이름 (2).확장자'처럼 새 이름으로."""
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    base, ext = os.path.splitext(path)
+    p, i = path, 1
+    while os.path.exists(p):
+        try:
+            with open(p, 'rb') as fp:
+                if fp.read() == data:
+                    return None
+        except (IOError, OSError):
+            pass
+        i += 1
+        p = '%s (%d)%s' % (base, i, ext)
+    with open(p + '.part', 'wb') as fp:
+        fp.write(data)
+    os.replace(p + '.part', p)
+    return p
+
+
 class FlowRun(object):
     """프로젝트 한 번 돌리기. test=True면 시험(요청·저장 노드는 첫 항목만, 보관함에 저장하지 않음)."""
 
-    def __init__(self, app, flow, mode='quick', test=False, upto=None, max_new=0, log=None, stop=None):
+    def __init__(self, app, flow, mode='quick', test=False, upto=None, max_new=0, log=None, stop=None, pick=None):
         self.app = app
         self.store = app.store
         self.flow = flow
@@ -721,6 +775,10 @@ class FlowRun(object):
         self._tvars = {}                # 테스트: 요청 노드마다 첫 항목으로 만든 요청(항목이 달라도 같은 요청인지 보려고)
         self.ncount =OrderedDict((k, {'in': 0, 'out': 0, 'fail': 0}) for k in self.nodes)
         self.samples = OrderedDict()
+        self.bodies = {}                # 테스트: 요청 노드 id -> (응답 본문, 파일 이름, 형식) — 화면에서 내려받기
+        # 테스트: 항목 추출 노드의 몇 번째 항목(0부터)만 다음 노드로 보낼지 (노드 id, 번호)
+        self.pick = (str(pick.get('node') or ''), int(pick.get('index') or 0)) if test and isinstance(pick, dict) else None
+        self._pickn = -1
         self.prefix = flow.get('key_prefix') if flow.get('key_prefix') is not None else flow.get('id', '') + '|'
         self.http = OrderedDict(FLOW_HTTP_DEFAULT)
         self.http.update(flow.get('http') or {})
@@ -930,9 +988,13 @@ class FlowRun(object):
             for out in fn(node, item):
                 self.ncount[nid]['out'] += 1
                 if sm is not None:
-                    self._record(sm, out.vals[nid])
+                    self._record(sm, out.vals[nid], nid)
                 if nid == self.upto:
                     continue
+                if self.pick and nid == self.pick[0]:
+                    self._pickn += 1
+                    if self._pickn != self.pick[1]:
+                        continue        # 테스트: 고른 행만 다음 노드로
                 for k in self.kids[nid]:
                     if out.port is not None and self.port.get((nid, k), out.port) != out.port:
                         continue
@@ -987,21 +1049,32 @@ class FlowRun(object):
             sm = self.samples[nid] = OrderedDict([('kind', ''), ('in', 0), ('out', 0), ('error', '')])
         return sm
 
-    def _record(self, sm, out):
+    def _record(self, sm, out, nid=None):
         sm['out'] += 1
         if isinstance(out, FResp):
             if sm['kind'] == 'resp':
                 return
             r = out.resp
-            text = out.text()
-            obj = out.json()
+            bk = body_kind(r)
+            fname = resp_file_name(r)
+            if nid and len(r.body) <= TEST_BODY_MAX:
+                self.bodies[nid] = (r.body, fname, r.ctype or '')
+            if bk == 'file':
+                text, obj = '', None
+            else:
+                text = out.text()
+                obj = out.json()
             jtext, jkeep = '', 0
             if obj is not None and len(text) > SAMPLE_TEXT:
                 jtext, jkeep = prune_json_text(obj, SAMPLE_TEXT)
             sm.update(kind='resp', method=out.method, status=r.status, url=r.url, ctype=r.ctype,
                       size=len(r.body), page=out.page, used=out.used, labels=out.labels, text=text[:SAMPLE_TEXT],
                       cut=len(text) > SAMPLE_TEXT, json=obj is not None, jtext=jtext, jkeep=jkeep,
-                      headers=[[k, v] for k, v in r.headers][:60])
+                      headers=[[k, v] for k, v in r.headers][:60], body=bk, fname=fname,
+                      fext=os.path.splitext(fname)[1].lower() or file_ext(r.ctype, r.url, r.body), kept=bool(nid) and len(r.body) <= TEST_BODY_MAX)
+            if bk == 'file':
+                sm['arrays'], sm['guesses'], sm['totals'] = [], [], []
+                return
             try:
                 d = describe_list_response(out.exch())
                 sm['arrays'] = d['arrays'][:12]
@@ -1560,6 +1633,7 @@ class FlowRun(object):
             self.totals[tkey]['seen'] += n
         if self.test:
             self._sm(node['id'])['order'] = src.order
+            self._sm(node['id'])['picked'] = self.pick[1] if self.pick and self.pick[0] == node['id'] else 0
         if n >= SPLIT_MAX and not self.test:
             self._warn('[%s] 한 응답의 항목이 %d개를 넘어 앞의 %d개만 처리했습니다. 한 페이지에 받는 건수를 줄여 주세요.'
                        % (node_label(node), SPLIT_MAX, SPLIT_MAX))
@@ -1822,6 +1896,25 @@ class FlowRun(object):
 
     # ---- 저장
 
+    def _out_path(self, node, item, resp, data, is_eml, rid):
+        """저장 노드의 '내보낼 폴더'에 쓸 전체 경로. 폴더를 비우면 ''(보관함에만 저장)."""
+        d = self.render(node.get('out_dir') or '', item, strict=False).strip().strip('"')
+        if not d:
+            return ''
+        d = os.path.expandvars(os.path.expanduser(d))
+        if not os.path.isabs(d):
+            d = os.path.join(self.app.data_dir, d)
+        ext = '.eml' if is_eml else file_ext(resp.ctype, resp.url, data)
+        name = self.render(node.get('out_name') or '', item, strict=False).strip()
+        if not name:
+            name = resp_file_name(resp) if not is_eml else ''
+        if not name:
+            name = rid or ('response_' + hashlib.sha1(data).hexdigest()[:10])
+        name = safe_name(name, 150, 'response')
+        if not os.path.splitext(name)[1]:
+            name += ext
+        return os.path.normpath(os.path.join(d, name))
+
     def _n_save(self, node, item):
         if self.test and node['id'] in self._once:
             return
@@ -1856,6 +1949,7 @@ class FlowRun(object):
             self._guard_same_content(data, rkey, meta, is_eml)
         ctype, url = src.resp.ctype, src.resp.url
         self._once.add(node['id'])
+        out_path = self._out_path(node, item, src.resp, data, is_eml, rid)
         if self.test:
             info = parse_eml(data) if is_eml else file_info(data, ctype, url, meta)
             out = OrderedDict([('저장 형식', '메일(eml)' if is_eml else '파일'),
@@ -1863,6 +1957,8 @@ class FlowRun(object):
                                ('제목', info['subject']), ('보낸사람', info['sender'] or info['from_name']),
                                ('날짜', info['date_local'] or '(받은 시각)'), ('폴더', folder),
                                ('크기', human_size(len(data))), ('키', rid or '(없음 — 중복 제거 노드가 없음)')])
+            if out_path:
+                out['내보낼 파일'] = out_path + ('  (같은 이름이 있으면 뒤에 (2) 등을 붙임)' if os.path.exists(out_path) else '')
             if found:
                 out['꺼낸 곳'] = 'JSON %s (%s)' % (found[1], found[2])
                 self._sm(node['id'])['inner'] = found[1]
@@ -1877,6 +1973,13 @@ class FlowRun(object):
             raise
         except Exception as e:      # 디스크·백신 잠금·경로 길이·깨진 메일 등: 이 항목만 실패로 남기고 계속
             raise FlowItemError('보관함에 저장하지 못했습니다: %s' % e)
+        if out_path:
+            try:
+                written = write_unique(out_path, data)
+            except (IOError, OSError) as e:
+                raise FlowItemError('내보낼 폴더에 쓰지 못했습니다(%s): %s' % (out_path, e))
+            if written:
+                self.log('  → 파일: %s' % written)
         for tr in item.track:
             tr['saved'] = True
         if is_new:
@@ -2487,6 +2590,7 @@ class FlowBook(object):
         self.lock = threading.RLock()
         self.sess = {}          # 프로젝트 id -> {호스트: Session}
         self.samples = {}       # 프로젝트 id -> {노드 id: 시험 결과}
+        self.bodies = {}        # 프로젝트 id -> {요청 노드 id: (테스트 응답 본문, 파일 이름, 형식)}
         self.notes = {}         # 프로젝트 id -> 세션 파일을 못 읽은 까닭
         self._sched = None
         prog = os.path.dirname(os.path.abspath(sys.argv[0] or '.'))
@@ -2978,8 +3082,9 @@ class FlowBook(object):
                 except (EVError, IOError, OSError):
                     pass
 
-    def test(self, flow, upto=None):
-        """화면의 '테스트': 저장하지 않은 프로젝트 그대로, 첫 항목만으로 돌려 노드마다 결과를 돌려준다."""
+    def test(self, flow, upto=None, pick=None):
+        """화면의 '테스트': 저장하지 않은 프로젝트 그대로, 첫 항목만으로 돌려 노드마다 결과를 돌려준다.
+        pick={'node': 항목 추출 노드, 'index': 번호}면 그 노드의 그 행만 다음 노드로 보낸다(왼쪽 표에서 행을 골라 테스트)."""
         f = normalize_flow(flow)
         lines = []
         wsw = []
@@ -2988,7 +3093,7 @@ class FlowBook(object):
                             log=lambda m, level='info': wsw.append(m.strip(' ⚠')) if level == 'warn' else None)
         except EVError:
             pass
-        run = FlowRun(self.app, f, test=True, upto=upto, log=lambda m, level='info': lines.append([level, m]))
+        run = FlowRun(self.app, f, test=True, upto=upto, pick=pick, log=lambda m, level='info': lines.append([level, m]))
         run.warnings.extend(wsw)
         error = ''
         try:
@@ -2997,14 +3102,30 @@ class FlowBook(object):
             error = str(e)
         except EVError as e:
             error = str(e)
+        if not error and run.pick and run.pick[0] in run.samples and run.samples[run.pick[0]]['out'] <= run.pick[1]:
+            error = '[%s] %d번째 행이 없습니다(항목 %d개).' % (node_label(run.nodes[run.pick[0]]), run.pick[1] + 1,
+                                                       run.samples[run.pick[0]]['out'])
         keep = self.samples.setdefault(f['id'], {})
+        bodies = self.bodies.setdefault(f['id'], {})
         for nid, sm in run.samples.items():
             keep[nid] = sm
+            bodies.pop(nid, None)
+        bodies.update(run.bodies)
         for nid in list(keep):
             if nid not in run.nodes:
                 keep.pop(nid, None)
         return {'samples': run.samples, 'stats': run.stats, 'error': error, 'ran': list(run.samples.keys()),
                 'warnings': run.warnings + run.incomplete}
+
+    def test_body(self, fid, nid):
+        """마지막 테스트에서 그 요청 노드가 받은 응답 본문 (데이터, 파일 이름)."""
+        b = (self.bodies.get(fid) or {}).get(nid)
+        if not b:
+            raise EVError('그 노드의 테스트 응답이 없습니다. 먼저 테스트하세요.')
+        data, name, ctype = b
+        if not name:
+            name = '%s_response%s' % (nid, file_ext(ctype, '', data))
+        return data, name
 
     # ---- 대조표(수집 이력 대조)
 
